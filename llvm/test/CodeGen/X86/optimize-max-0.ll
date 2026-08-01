@@ -158,11 +158,9 @@ define void @foo(ptr %r, i32 %s, i32 %w, i32 %x, ptr %j, i32 %d) nounwind {
 ; CHECK-NEXT:    pushl %ebx
 ; CHECK-NEXT:    pushl %ebp
 ; CHECK-NEXT:    movl %ebp, %edi
-; CHECK-NEXT:    movl %ebx, %ebp
-; CHECK-NEXT:    movl %edx, %ebx
+; CHECK-NEXT:    movl %edx, %ebp
 ; CHECK-NEXT:    calll _memcpy
-; CHECK-NEXT:    movl %ebx, %edx
-; CHECK-NEXT:    movl %ebp, %ebx
+; CHECK-NEXT:    movl %ebp, %edx
 ; CHECK-NEXT:    movl %edi, %ebp
 ; CHECK-NEXT:    addl $16, %esp
 ; CHECK-NEXT:    addl %esi, %ebp

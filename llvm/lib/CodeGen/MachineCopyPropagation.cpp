@@ -56,6 +56,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/iterator_range.h"
+#include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -479,6 +480,261 @@ public:
     Copies.clear();
   }
 };
+
+class SpillChainEraser {
+  using ChainType = DenseMap<MachineInstr *, SmallVector<MachineInstr *, 8>>;
+  const TargetRegisterInfo *TRI = nullptr;
+  const TargetInstrInfo *TII = nullptr;
+  const MachineRegisterInfo *MRI = nullptr;
+
+  LiveRegUnits ModifiedRegUnits, UsedRegUnits;
+  ChainType SpillChain, ReloadChain;
+  SmallDenseMap<MachineInstr *, MachineInstr *> InChain;
+  bool EnableGenericCopy;
+
+  struct TrackInfo {
+    MachineInstr *MostRecentDefCopy = nullptr;
+    MachineInstr *MostRecentUseCopy = nullptr;
+  };
+  DenseMap<MCRegUnit, TrackInfo> Copies;
+
+  bool isInChain(MachineInstr *MI) const {
+    return InChain.find(MI) != InChain.end();
+  }
+
+  bool isFoldableCopy(const DestSourcePair &Copy) const {
+    auto [Dst, Src] = getDstSrcMCRegs(Copy);
+    return Src && Dst && !TRI->regsOverlap(Src, Dst) &&
+           Copy.Source->isRenamable() && Copy.Destination->isRenamable();
+  }
+
+  bool mightBeCandidate(MachineInstr *MI, MCRegister Dst, MCRegister Src,
+                        MachineInstr **Paired) const {
+    MachineInstr *Prev = getMostRecentDefCopy(Src);
+    if (Prev == nullptr)
+      return false;
+    LLVM_DEBUG(dbgs() << "MCP: Might be spill candidate: " << *Prev);
+    if (isInChain(Prev))
+      return false;
+    std::optional<DestSourcePair> PrevCopyOperands =
+        isCopyInstr(*Prev, *TII, EnableGenericCopy);
+    if (!PrevCopyOperands)
+      return false;
+    if (!isFoldableCopy(*PrevCopyOperands))
+      return false;
+    auto [PrevDst, PrevSrc] = getDstSrcMCRegs(*PrevCopyOperands);
+    if (PrevDst != Src || PrevSrc != Dst)
+      return false;
+    *Paired = Prev;
+    return true;
+  }
+
+  MachineInstr *getChainLeader(MachineInstr *MI, MCRegister Dst,
+                               MCRegister Src) const {
+    // Must be a candidate first.
+    MachineInstr *Prev = getMostRecentUseCopy(Dst);
+    if (Prev == nullptr)
+      return nullptr;
+    std::optional<DestSourcePair> PrevCopyOperands =
+        isCopyInstr(*Prev, *TII, EnableGenericCopy);
+    if (!PrevCopyOperands)
+      return nullptr;
+    auto [PrevDst, PrevSrc] = getDstSrcMCRegs(*PrevCopyOperands);
+    if (PrevSrc != Dst)
+      return nullptr;
+    auto It = InChain.find(Prev);
+    if (It == InChain.end())
+      return nullptr;
+    return It->second;
+  }
+
+  void invalidateRegUnit(MCRegUnit RU) {
+    Copies.erase(RU);
+  }
+
+  void invalidateRegUnits(const LiveRegUnits &LRU) {
+    for (unsigned B : LRU.getBitVector().set_bits()) {
+      MCRegUnit RU = static_cast<MCRegUnit>(B);
+      invalidateRegUnit(RU);
+    }
+  }
+  
+  MachineInstr *getMostRecentDefCopy(MCRegister Reg) const {
+    bool valid = true;
+    MachineInstr *Res = nullptr;
+    for (MCRegUnit RU : TRI->regunits(Reg)) {
+      MachineInstr *Tmp = getMostRecentDefCopy(RU);
+      if (Res == nullptr) {
+        Res = Tmp;
+        continue;
+      }
+      valid = valid && (Res == Tmp);
+    }
+    return valid ? Res : nullptr;
+  }
+
+  MachineInstr *getMostRecentUseCopy(MCRegister Reg) const {
+    bool valid = true;
+    MachineInstr *Res = nullptr;
+    for (MCRegUnit RU : TRI->regunits(Reg)) {
+      MachineInstr *Tmp = getMostRecentUseCopy(RU);
+      if (Res == nullptr) {
+        Res = Tmp;
+        continue;
+      }
+      valid = valid && (Res == Tmp);
+    }
+    return valid ? Res : nullptr;
+  }
+
+  MachineInstr *getMostRecentDefCopy(MCRegUnit RU) const {
+    auto It = Copies.find(RU);
+    if (It == Copies.end())
+      return nullptr;
+    return It->second.MostRecentDefCopy;
+  }
+
+  MachineInstr *getMostRecentUseCopy(MCRegUnit RU) const {
+    auto It = Copies.find(RU);
+    if (It == Copies.end())
+      return nullptr;
+    return It->second.MostRecentUseCopy;
+  }
+
+  void AddToChain(ChainType &Chain, MachineInstr *L, MachineInstr *MI) {
+    Chain[L].emplace_back(MI);
+  }
+
+  void trackRegUnitsInCopy(MachineInstr *MI) {
+    for (unsigned B : ModifiedRegUnits.getBitVector().set_bits()) {
+      MCRegUnit RU = static_cast<MCRegUnit>(B);
+      Copies[RU].MostRecentDefCopy = MI;
+    }
+    for (unsigned B : UsedRegUnits.getBitVector().set_bits()) {
+      MCRegUnit RU = static_cast<MCRegUnit>(B);
+      Copies[RU].MostRecentUseCopy = MI;
+    }
+  }
+
+  void UpdateRegister(MachineInstr *MI, const MachineOperand *Old,
+                      const MachineOperand *New) const {
+    for (MachineOperand &MO : MI->operands()) {
+      if (&MO == Old)
+        MO.setReg(New->getReg());
+    }
+  }
+
+  bool ValidateRegClass(Register Dst, Register Src) const {
+    return TRI->getCommonMinimalPhysRegClass(Dst, Src) != nullptr;
+  }
+
+  bool TryFoldSpillageCopies(const SmallVectorImpl<MachineInstr *> &SC,
+                             const SmallVectorImpl<MachineInstr *> &RC) {
+    assert(SC.size() == RC.size() && "Spill-reload should be paired");
+
+    // We need at least 3 pairs of copies for the transformation to apply,
+    // because the first outermost pair cannot be removed since we don't
+    // recolor outside of the chain and that we need at least one temporary
+    // spill slot to shorten the chain. If we only have a chain of two
+    // pairs, we already have the shortest sequence this code can handle:
+    // the outermost pair for the temporary spill slot, and the pair that
+    // use that temporary spill slot for the other end of the chain.
+    // TODO: We might be able to simplify to one spill-reload pair if collecting
+    // more infomation about the outermost COPY.
+    if (SC.size() <= 2)
+      return false;
+
+    DestSourcePair InnerMostSpillCopy =
+        *isCopyInstr(*SC[0], *TII, EnableGenericCopy);
+    DestSourcePair OuterMostSpillCopy =
+        *isCopyInstr(*SC.back(), *TII, EnableGenericCopy);
+    DestSourcePair InnerMostReloadCopy =
+        *isCopyInstr(*RC[0], *TII, EnableGenericCopy);
+    DestSourcePair OuterMostReloadCopy =
+        *isCopyInstr(*RC.back(), *TII, EnableGenericCopy);
+    if (!ValidateRegClass(getSrcMCReg(OuterMostSpillCopy),
+                          getSrcMCReg(InnerMostSpillCopy)) ||
+        !ValidateRegClass(getDstMCReg(InnerMostReloadCopy),
+                          getDstMCReg(OuterMostReloadCopy)))
+      return false;
+
+    SpillageChainsLength += SC.size() + RC.size();
+    NumSpillageChains += 1;
+
+    UpdateRegister(SC[0], InnerMostSpillCopy.Destination,
+                   OuterMostSpillCopy.Source);
+    UpdateRegister(RC[0], InnerMostReloadCopy.Source,
+                   OuterMostReloadCopy.Destination);
+
+    for (size_t I = 1; I < SC.size() - 1; ++I) {
+      SC[I]->eraseFromParent();
+      RC[I]->eraseFromParent();
+      NumDeletes += 2;
+    }
+
+    return true;
+  }
+
+  bool foldCopies() {
+    bool Changed = false;
+    for (auto I = SpillChain.begin(), E = SpillChain.end(); I != E; ++I) {
+      auto &SC = I->second;
+      assert(ReloadChain.count(I->first) &&
+             "Reload chain of the same leader should exist");
+      auto &RC = ReloadChain[I->first];
+      Changed |= TryFoldSpillageCopies(SC, RC);
+    }
+    return Changed;
+  }
+
+public:
+  explicit SpillChainEraser(const TargetRegisterInfo *TRI,
+                            const TargetInstrInfo *TII,
+                            const MachineRegisterInfo *MRI,
+                            bool EnableGenericCopy)
+      : TRI(TRI), TII(TII), MRI(MRI), ModifiedRegUnits(*TRI), UsedRegUnits(*TRI),
+        EnableGenericCopy(EnableGenericCopy) {}
+
+  bool processBasicBlock(MachineBasicBlock &MBB);
+};
+
+bool SpillChainEraser::processBasicBlock(MachineBasicBlock &MBB) {
+  for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+    ModifiedRegUnits.clear();
+    UsedRegUnits.clear();
+    std::optional<DestSourcePair> CopyOperands =
+        isCopyInstr(MI, *TII, EnableGenericCopy);
+    if (CopyOperands) {
+      auto [Dst, Src] = getDstSrcMCRegs(*CopyOperands);
+      MachineInstr *Spill = nullptr;
+      LLVM_DEBUG(dbgs() << "MCP: Searching paired spill for reload: " << MI);
+      if (isFoldableCopy(*CopyOperands) &&
+          mightBeCandidate(&MI, Dst, Src, &Spill)) {
+        assert(Spill != nullptr);
+        LLVM_DEBUG(dbgs() << "MCP: Found paired spill: " << *Spill);
+        if (MachineInstr *L = getChainLeader(&MI, Dst, Src)) {
+          LLVM_DEBUG(dbgs() << "MCP: Belongs to: " << *L);
+          AddToChain(SpillChain, L, Spill);
+          InChain[Spill] = L;
+          AddToChain(ReloadChain, L, &MI);
+          InChain[&MI] = L;
+        } else {
+          AddToChain(SpillChain, Spill, Spill);
+          InChain[Spill] = Spill;
+          AddToChain(ReloadChain, Spill, &MI);
+          InChain[&MI] = Spill;
+        }
+      }
+      LiveRegUnits::accumulateUsedDefed(MI, ModifiedRegUnits, UsedRegUnits, TRI);
+      trackRegUnitsInCopy(&MI);
+      continue;
+    }
+    LiveRegUnits::accumulateUsedDefed(MI, ModifiedRegUnits, UsedRegUnits, TRI);
+    invalidateRegUnits(ModifiedRegUnits);
+    invalidateRegUnits(UsedRegUnits);
+  }
+  return foldCopies();
+}
 
 class MachineCopyPropagation {
   const TargetRegisterInfo *TRI = nullptr;
@@ -1639,8 +1895,11 @@ bool MachineCopyPropagation::run(MachineFunction &MF) {
   MRI = &MF.getRegInfo();
 
   for (MachineBasicBlock &MBB : MF) {
-    if (IsSpillageCopyElimEnabled)
-      eliminateSpillageCopies(MBB);
+    if (IsSpillageCopyElimEnabled) {
+      Changed |=
+          SpillChainEraser(TRI, TII, MRI, UseCopyInstr).processBasicBlock(MBB);
+      // eliminateSpillageCopies(MBB);
+    }
     backwardCopyPropagateBlock(MBB);
     forwardCopyPropagateBlock(MBB);
   }
