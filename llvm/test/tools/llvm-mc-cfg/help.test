@@ -1,0 +1,18 @@
+# RUN: llvm-mc-cfg --help | FileCheck %s --check-prefix=HELP
+# RUN: llvm-mc-cfg -h | FileCheck %s --check-prefix=HELP
+# RUN: llvm-mc-cfg --version | FileCheck %s --check-prefix=VERSION
+# RUN: llvm-mc-cfg -v | FileCheck %s --check-prefix=VERSION
+# RUN: not llvm-mc-cfg 2>&1 | FileCheck %s --check-prefix=NOINPUT
+# RUN: not llvm-mc-cfg %t.missing 2>&1 | FileCheck %s --check-prefix=MISSING
+
+# HELP: USAGE: llvm-mc-cfg [options] <input object file>
+# HELP: --cfg-only
+# HELP: --demangle
+# HELP: --func=<name>
+# HELP: --output=<file>
+
+# VERSION: LLVM version
+# VERSION: Registered Targets:
+
+# NOINPUT: error: no input file specified
+# MISSING: error: '{{.*}}missing':

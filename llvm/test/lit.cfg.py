@@ -286,6 +286,7 @@ tools.extend(
         "llvm-lto",
         "llvm-lto2",
         "llvm-mc",
+        "llvm-mc-cfg",
         "llvm-mca",
         "llvm-modextract",
         "llvm-nm",

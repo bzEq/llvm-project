@@ -127,6 +127,7 @@ set(LLVM_TEST_DEPENDS
   llvm-locstats
   llvm-lto2
   llvm-mc
+  llvm-mc-cfg
   llvm-mca
   llvm-ml
   llvm-ml64
